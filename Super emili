@@ -1,0 +1,680 @@
+<!doctype html>
+<html lang="it">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Super Emili</title>
+  <style>
+    html, body { margin:0; height:100%; background:#0b1020; font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial; }
+    #wrap { display:grid; place-items:center; height:100%; }
+    canvas { width:min(960px, 100vw); height:auto; image-rendering: pixelated; background:#79c7ff; border: 3px solid #0f1730; border-radius:12px; }
+    .hud {
+      position: fixed; top: 12px; left: 12px; right: 12px;
+      display:flex; gap:12px; align-items:center; justify-content:space-between;
+      color:#e8f0ff; text-shadow:0 2px 0 rgba(0,0,0,.35);
+      pointer-events:none;
+    }
+    .pill {
+      pointer-events:none;
+      background: rgba(15, 23, 48, .65);
+      border: 1px solid rgba(232, 240, 255, .22);
+      padding: 8px 10px;
+      border-radius: 999px;
+      backdrop-filter: blur(6px);
+      font-size: 14px;
+    }
+    .keys { opacity:.9; }
+    .btn {
+      pointer-events:auto;
+      cursor:pointer;
+      user-select:none;
+      background:#ffdd57;
+      border: 2px solid #8a6b00;
+      padding: 8px 12px;
+      border-radius: 12px;
+      font-weight: 700;
+      color:#1b1400;
+      box-shadow: 0 6px 0 #8a6b00;
+      transform: translateY(0);
+    }
+    .btn:active { transform: translateY(4px); box-shadow: 0 2px 0 #8a6b00; }
+  </style>
+</head>
+<body>
+  <div class="hud">
+    <div class="pill" id="hudLeft">SUPER EMILI • Monete: 0 • Vite: 3</div>
+    <div class="pill keys">← → / A D muovi • ↑ / W / Spazio salta • R restart</div>
+    <div class="btn" id="restartBtn">Restart</div>
+  </div>
+  <div id="wrap">
+    <canvas id="c" width="960" height="540"></canvas>
+  </div>
+
+<script>
+(() => {
+  // ======= Config =======
+  const canvas = document.getElementById("c");
+  const ctx = canvas.getContext("2d");
+
+  const TILE = 32;
+  const GRAV = 2400;      // px/s^2
+  const MOVE = 420;       // px/s
+  const JUMP = 820;       // initial jump velocity
+  const FRICTION = 0.82;  // horizontal damping in air/ground
+  const MAX_FALL = 1200;
+
+  // ======= Input =======
+  const keys = new Set();
+  addEventListener("keydown", (e) => {
+    const k = e.key.toLowerCase();
+    keys.add(k);
+    if (k === "r") resetGame();
+    if (["arrowup"," ","w"].includes(e.key)) e.preventDefault();
+  }, { passive:false });
+  addEventListener("keyup", (e) => keys.delete(e.key.toLowerCase()));
+
+  document.getElementById("restartBtn").onclick = resetGame;
+
+  const hudLeft = document.getElementById("hudLeft");
+
+  // ======= Utility =======
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+  const rectsOverlap = (a, b) =>
+    a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+
+  // ======= Level (tilemap) =======
+  // Legend:
+  // 0 empty
+  // 1 solid ground/block
+  // 2 coin
+  // 3 spikes (hazard)
+  // 4 goal flag
+  // 5 enemy spawn
+  const levelW = 120;
+  const levelH = 17;
+
+  // Build a simple long level programmatically.
+  const map = Array.from({length: levelH}, () => Array(levelW).fill(0));
+
+  function fillRect(tx, ty, tw, th, val) {
+    for (let y=ty; y<ty+th; y++) for (let x=tx; x<tx+tw; x++) {
+      if (y>=0 && y<levelH && x>=0 && x<levelW) map[y][x]=val;
+    }
+  }
+
+  // Base ground
+  fillRect(0, 16, levelW, 1, 1);
+
+  // Platforms & structures
+  fillRect(6, 14, 8, 1, 1);
+  fillRect(18, 12, 6, 1, 1);
+  fillRect(30, 15, 10, 1, 1);
+  fillRect(45, 13, 7, 1, 1);
+  fillRect(58, 10, 8, 1, 1);
+  fillRect(72, 14, 6, 1, 1);
+  fillRect(84, 12, 10, 1, 1);
+  fillRect(100, 15, 8, 1, 1);
+
+  // Some walls/blocks
+  fillRect(26, 13, 1, 3, 1);
+  fillRect(27, 13, 1, 1, 1);
+  fillRect(40, 11, 1, 5, 1);
+
+  // Coins
+  const coinSpots = [
+    [8,13],[10,13],[12,13],
+    [19,11],[21,11],[23,11],
+    [33,14],[35,14],[37,14],
+    [46,12],[48,12],[50,12],
+    [59,9],[61,9],[63,9],[65,9],
+    [73,13],[75,13],
+    [86,11],[88,11],[90,11],[92,11],
+    [103,14],[105,14],[107,14]
+  ];
+  for (const [x,y] of coinSpots) map[y][x] = 2;
+
+  // Spikes (hazard pits)
+  fillRect(14, 16, 3, 1, 3);
+  fillRect(41, 16, 4, 1, 3);
+  fillRect(66, 16, 3, 1, 3);
+  fillRect(96, 16, 4, 1, 3);
+
+  // Goal
+  map[15][114] = 4;
+  fillRect(113, 16, 4, 1, 1);
+
+  // Enemy spawns
+  const enemySpawns = [[12,15],[22,11],[36,14],[49,12],[61,9],[76,13],[90,11],[105,14]];
+  for (const [x,y] of enemySpawns) map[y][x] = 5;
+
+  // ======= Entities =======
+  const player = {
+    x: 2*TILE, y: 10*TILE, w: 22, h: 28,
+    vx: 0, vy: 0,
+    onGround: false,
+    facing: 1,
+    invuln: 0
+  };
+
+  let enemies = [];
+  let coinsTotal = 0;
+  let coinsGot = 0;
+  let lives = 3;
+  let won = false;
+  let dead = false;
+
+  function rebuildEntitiesFromMap() {
+    enemies = [];
+    coinsTotal = 0;
+    coinsGot = 0;
+    for (let y=0; y<levelH; y++) {
+      for (let x=0; x<levelW; x++) {
+        if (map[y][x] === 2) coinsTotal++;
+        if (map[y][x] === 5) {
+          enemies.push({
+            x: x*TILE + 4,
+            y: y*TILE + 6,
+            w: 24, h: 22,
+            vx: (Math.random() < 0.5 ? -1 : 1) * 110,
+            vy: 0,
+            alive: true
+          });
+          map[y][x] = 0; // clear spawn tile
+        }
+      }
+    }
+  }
+
+  function resetPlayer() {
+    player.x = 2*TILE; player.y = 10*TILE;
+    player.vx = 0; player.vy = 0;
+    player.onGround = false;
+    player.invuln = 1.2;
+    won = false;
+    dead = false;
+  }
+
+  function resetGame() {
+    // Rebuild base map (coins and spikes remain); enemies respawn
+    // NOTE: coins already collected won't persist across full reset (intentional).
+    // If you want persistence across deaths, we can change it.
+    // Reapply coins in their spots
+    for (const [x,y] of coinSpots) map[y][x] = 2;
+    // Reapply spikes/goal/ground are unchanged as we didn't overwrite them in gameplay
+    // Reapply enemy spawns
+    for (const [x,y] of enemySpawns) map[y][x] = 5;
+
+    lives = 3;
+    rebuildEntitiesFromMap();
+    resetPlayer();
+  }
+
+  rebuildEntitiesFromMap();
+
+  // ======= Collision with tiles =======
+  function isSolidAt(tx, ty) {
+    if (tx < 0 || ty < 0 || tx >= levelW || ty >= levelH) return false;
+    return map[ty][tx] === 1;
+  }
+  function tileAtPixel(px, py) {
+    return { tx: Math.floor(px / TILE), ty: Math.floor(py / TILE) };
+  }
+
+  function resolveTileCollisions(ent) {
+    // axis-separated AABB vs tile grid
+    // Horizontal
+    ent.x += ent.vx * dt;
+    let left = Math.floor(ent.x / TILE);
+    let right = Math.floor((ent.x + ent.w) / TILE);
+    let top = Math.floor(ent.y / TILE);
+    let bottom = Math.floor((ent.y + ent.h - 1) / TILE);
+
+    for (let ty = top; ty <= bottom; ty++) {
+      if (ent.vx > 0) {
+        if (isSolidAt(right, ty)) {
+          ent.x = right * TILE - ent.w - 0.001;
+          ent.vx = 0;
+          break;
+        }
+      } else if (ent.vx < 0) {
+        if (isSolidAt(left, ty)) {
+          ent.x = (left + 1) * TILE + 0.001;
+          ent.vx = 0;
+          break;
+        }
+      }
+    }
+
+    // Vertical
+    ent.y += ent.vy * dt;
+    left = Math.floor(ent.x / TILE);
+    right = Math.floor((ent.x + ent.w) / TILE);
+    top = Math.floor(ent.y / TILE);
+    bottom = Math.floor((ent.y + ent.h) / TILE);
+
+    ent.onGround = false;
+    for (let tx = left; tx <= right; tx++) {
+      if (ent.vy > 0) {
+        if (isSolidAt(tx, bottom)) {
+          ent.y = bottom * TILE - ent.h - 0.001;
+          ent.vy = 0;
+          ent.onGround = true;
+          break;
+        }
+      } else if (ent.vy < 0) {
+        if (isSolidAt(tx, top)) {
+          ent.y = (top + 1) * TILE + 0.001;
+          ent.vy = 0;
+          break;
+        }
+      }
+    }
+  }
+
+  // ======= Gameplay interactions =======
+  function handlePlayerTileInteractions() {
+    // Check tiles under/around player for coins, spikes, goal
+    const corners = [
+      [player.x + 2, player.y + 2],
+      [player.x + player.w - 2, player.y + 2],
+      [player.x + 2, player.y + player.h - 2],
+      [player.x + player.w - 2, player.y + player.h - 2],
+      [player.x + player.w/2, player.y + player.h/2],
+    ];
+    for (const [px, py] of corners) {
+      const {tx, ty} = tileAtPixel(px, py);
+      if (tx<0||ty<0||tx>=levelW||ty>=levelH) continue;
+      const t = map[ty][tx];
+      if (t === 2) {
+        map[ty][tx] = 0;
+        coinsGot++;
+      } else if (t === 3) {
+        // spikes
+        if (player.invuln <= 0) killPlayer();
+      } else if (t === 4) {
+        won = true;
+      }
+    }
+  }
+
+  function killPlayer() {
+    if (dead || won) return;
+    lives--;
+    dead = true;
+    player.vx = 0;
+    player.vy = -650;
+    player.invuln = 0;
+    if (lives <= 0) {
+      // full reset after "game over" state
+      // keep it simple: restart everything
+      resetGame();
+    } else {
+      // respawn quickly
+      setTimeout(() => resetPlayer(), 550);
+    }
+  }
+
+  // ======= Camera =======
+  const cam = { x: 0, y: 0 };
+  function updateCamera() {
+    const targetX = player.x - canvas.width * 0.35;
+    cam.x = clamp(targetX, 0, levelW*TILE - canvas.width);
+    cam.y = 0;
+  }
+
+  // ======= Rendering =======
+  function drawBackground() {
+    // simple parallax hills
+    ctx.fillStyle = "#79c7ff";
+    ctx.fillRect(0,0,canvas.width,canvas.height);
+
+    // far hills
+    ctx.save();
+    ctx.translate(-cam.x*0.25, 0);
+    ctx.fillStyle = "rgba(15, 80, 120, 0.25)";
+    for (let i=0;i<12;i++){
+      const x = i*240;
+      ctx.beginPath();
+      ctx.arc(x+120, 430, 160, Math.PI, 0);
+      ctx.fill();
+    }
+    ctx.restore();
+
+    // clouds
+    ctx.save();
+    ctx.translate(-cam.x*0.15, 0);
+    ctx.fillStyle = "rgba(255,255,255,0.85)";
+    for (let i=0;i<10;i++){
+      const x = (i*320 + 80) % (levelW*TILE + 600) - 300;
+      const y = 70 + (i%3)*35;
+      blob(x, y, 70, 26);
+    }
+    ctx.restore();
+  }
+
+  function blob(x,y,w,h){
+    ctx.beginPath();
+    ctx.ellipse(x, y, w*0.33, h*0.55, 0, 0, Math.PI*2);
+    ctx.ellipse(x+w*0.25, y-h*0.15, w*0.26, h*0.5, 0, 0, Math.PI*2);
+    ctx.ellipse(x+w*0.5, y, w*0.33, h*0.55, 0, 0, Math.PI*2);
+    ctx.ellipse(x+w*0.75, y-h*0.12, w*0.26, h*0.5, 0, 0, Math.PI*2);
+    ctx.fill();
+  }
+
+  function drawTiles() {
+    const startX = Math.floor(cam.x / TILE);
+    const endX = Math.ceil((cam.x + canvas.width) / TILE);
+    const startY = 0;
+    const endY = levelH;
+
+    for (let y = startY; y < endY; y++) {
+      for (let x = startX; x < endX; x++) {
+        if (x < 0 || x >= levelW) continue;
+        const t = map[y][x];
+        const px = x*TILE - cam.x;
+        const py = y*TILE - cam.y;
+
+        if (t === 1) {
+          // ground block
+          ctx.fillStyle = "#2b5b2b";
+          ctx.fillRect(px, py, TILE, TILE);
+          ctx.fillStyle = "rgba(255,255,255,0.15)";
+          ctx.fillRect(px, py, TILE, 6);
+          ctx.fillStyle = "rgba(0,0,0,0.12)";
+          ctx.fillRect(px, py+TILE-6, TILE, 6);
+        } else if (t === 2) {
+          // coin
+          ctx.fillStyle = "#ffd54a";
+          ctx.beginPath();
+          ctx.ellipse(px + TILE/2, py + TILE/2, 8, 12, 0, 0, Math.PI*2);
+          ctx.fill();
+          ctx.fillStyle = "rgba(255,255,255,0.35)";
+          ctx.beginPath();
+          ctx.ellipse(px + TILE/2 - 3, py + TILE/2 - 2, 3, 6, 0, 0, Math.PI*2);
+          ctx.fill();
+        } else if (t === 3) {
+          // spikes
+          ctx.fillStyle = "#3a1b1b";
+          ctx.fillRect(px, py, TILE, TILE);
+          ctx.fillStyle = "#ff4d4d";
+          ctx.beginPath();
+          ctx.moveTo(px+4, py+TILE-6);
+          ctx.lineTo(px+TILE/2, py+6);
+          ctx.lineTo(px+TILE-4, py+TILE-6);
+          ctx.closePath();
+          ctx.fill();
+        } else if (t === 4) {
+          // goal flag
+          ctx.fillStyle = "#222a55";
+          ctx.fillRect(px+14, py-24, 6, TILE+24);
+          ctx.fillStyle = "#ff5db1";
+          ctx.beginPath();
+          ctx.moveTo(px+20, py-20);
+          ctx.lineTo(px+52, py-8);
+          ctx.lineTo(px+20, py+4);
+          ctx.closePath();
+          ctx.fill();
+        }
+      }
+    }
+  }
+
+  function drawPlayer() {
+    const px = player.x - cam.x;
+    const py = player.y - cam.y;
+
+    // blink if invulnerable
+    if (player.invuln > 0 && Math.floor(perfNow*18) % 2 === 0) return;
+
+    // body
+    ctx.fillStyle = "#ff2d2d";
+    ctx.fillRect(px, py, player.w, player.h);
+
+    // hat/visor
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(px, py, player.w, 6);
+
+    // face detail
+    ctx.fillStyle = "#101018";
+    const eyeX = px + (player.facing > 0 ? player.w-9 : 5);
+    ctx.fillRect(eyeX, py+10, 4, 4);
+
+    // shoes
+    ctx.fillStyle = "#2a1b0b";
+    ctx.fillRect(px+2, py+player.h-4, 8, 4);
+    ctx.fillRect(px+player.w-10, py+player.h-4, 8, 4);
+  }
+
+  function drawEnemies() {
+    for (const e of enemies) {
+      if (!e.alive) continue;
+      const px = e.x - cam.x;
+      const py = e.y - cam.y;
+      ctx.fillStyle = "#6b2cff";
+      ctx.fillRect(px, py, e.w, e.h);
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(px+4, py+4, e.w-8, 5);
+      ctx.fillStyle = "#101018";
+      ctx.fillRect(px+6, py+12, 4, 4);
+      ctx.fillRect(px+e.w-10, py+12, 4, 4);
+    }
+  }
+
+  function drawOverlay() {
+    if (won) {
+      banner("HAI VINTO! 🎉", "Super Emili è fiero di te. Premi R o Restart.");
+    } else if (dead) {
+      banner("OPS! 💥", "Riprova! (respawn automatico) • Premi R per restart.");
+    }
+  }
+
+  function banner(title, sub) {
+    ctx.save();
+    ctx.fillStyle = "rgba(0,0,0,0.45)";
+    ctx.fillRect(0,0,canvas.width,canvas.height);
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "700 52px system-ui, -apple-system, Segoe UI, Roboto, Arial";
+    ctx.textAlign = "center";
+    ctx.fillText(title, canvas.width/2, canvas.height/2 - 10);
+    ctx.font = "500 18px system-ui, -apple-system, Segoe UI, Roboto, Arial";
+    ctx.fillStyle = "rgba(255,255,255,0.92)";
+    ctx.fillText(sub, canvas.width/2, canvas.height/2 + 28);
+    ctx.restore();
+  }
+
+  // ======= Update loop =======
+  let last = performance.now();
+  let dt = 0;
+  let perfNow = 0;
+
+  function step(now) {
+    perfNow = now;
+    dt = Math.min(1/30, (now - last) / 1000);
+    last = now;
+
+    update(dt);
+    render();
+
+    requestAnimationFrame(step);
+  }
+
+  function update(dtLocal) {
+    if (won) {
+      player.vx *= 0.9;
+      player.vy = Math.min(player.vy + GRAV*dtLocal, MAX_FALL);
+      resolveTileCollisions(player);
+      updateCamera();
+      updateHUD();
+      return;
+    }
+
+    // Invulnerability timer
+    player.invuln = Math.max(0, player.invuln - dtLocal);
+
+    // Input movement
+    const left = keys.has("arrowleft") || keys.has("a");
+    const right = keys.has("arrowright") || keys.has("d");
+    const jump = keys.has("arrowup") || keys.has("w") || keys.has(" ");
+
+    if (!dead) {
+      if (left && !right) {
+        player.vx = -MOVE;
+        player.facing = -1;
+      } else if (right && !left) {
+        player.vx = MOVE;
+        player.facing = 1;
+      } else {
+        player.vx *= player.onGround ? 0.72 : FRICTION;
+        if (Math.abs(player.vx) < 6) player.vx = 0;
+      }
+
+      // Jump (edge-trigger)
+      if (jump && player.onGround && !player._jumpHeld) {
+        player.vy = -JUMP;
+        player.onGround = false;
+      }
+      player._jumpHeld = jump;
+    }
+
+    // Gravity
+    player.vy = Math.min(player.vy + GRAV*dtLocal, MAX_FALL);
+
+    // Collisions
+    resolveTileCollisions(player);
+
+    // Fell off the world
+    if (player.y > levelH*TILE + 120) {
+      if (player.invuln <= 0) killPlayer();
+    }
+
+    // Interactions
+    handlePlayerTileInteractions();
+
+    // Enemies update + collisions
+    updateEnemies(dtLocal);
+
+    // Camera & HUD
+    updateCamera();
+    updateHUD();
+  }
+
+  function updateEnemies(dtLocal) {
+    for (const e of enemies) {
+      if (!e.alive) continue;
+
+      // basic patrol: keep moving, turn around at edges/walls
+      e.vy = Math.min(e.vy + GRAV*dtLocal, MAX_FALL);
+
+      // small AI: if about to hit wall, reverse
+      const aheadX = e.vx > 0 ? (e.x + e.w + 2) : (e.x - 2);
+      const footY = e.y + e.h + 2;
+      const {tx: ax, ty: ay} = tileAtPixel(aheadX, e.y + e.h/2);
+      const {tx: fx, ty: fy} = tileAtPixel(aheadX, footY);
+
+      // wall in front or no floor ahead => turn
+      const wallAhead = isSolidAt(ax, ay);
+      const noFloor = !isSolidAt(fx, fy);
+      if (wallAhead || noFloor) e.vx *= -1;
+
+      // apply collisions
+      resolveTileCollisionsEnemy(e, dtLocal);
+
+      // Player collision
+      if (!dead && player.invuln <= 0) {
+        const pRect = {x: player.x, y: player.y, w: player.w, h: player.h};
+        const eRect = {x: e.x, y: e.y, w: e.w, h: e.h};
+        if (rectsOverlap(pRect, eRect)) {
+          const playerBottom = player.y + player.h;
+          const enemyTop = e.y;
+          const falling = player.vy > 120;
+
+          // stomp if coming from above and falling
+          if (falling && playerBottom - enemyTop < 14) {
+            e.alive = false;
+            player.vy = -560; // bounce
+          } else {
+            killPlayer();
+          }
+        }
+      }
+    }
+  }
+
+  function resolveTileCollisionsEnemy(ent, dtLocal) {
+    // Similar to player collision but without onGround flag needed
+    ent.x += ent.vx * dtLocal;
+
+    let left = Math.floor(ent.x / TILE);
+    let right = Math.floor((ent.x + ent.w) / TILE);
+    let top = Math.floor(ent.y / TILE);
+    let bottom = Math.floor((ent.y + ent.h - 1) / TILE);
+
+    for (let ty = top; ty <= bottom; ty++) {
+      if (ent.vx > 0) {
+        if (isSolidAt(right, ty)) {
+          ent.x = right * TILE - ent.w - 0.001;
+          ent.vx *= -1;
+          break;
+        }
+      } else if (ent.vx < 0) {
+        if (isSolidAt(left, ty)) {
+          ent.x = (left + 1) * TILE + 0.001;
+          ent.vx *= -1;
+          break;
+        }
+      }
+    }
+
+    ent.y += ent.vy * dtLocal;
+
+    left = Math.floor(ent.x / TILE);
+    right = Math.floor((ent.x + ent.w) / TILE);
+    top = Math.floor(ent.y / TILE);
+    bottom = Math.floor((ent.y + ent.h) / TILE);
+
+    for (let tx = left; tx <= right; tx++) {
+      if (ent.vy > 0) {
+        if (isSolidAt(tx, bottom)) {
+          ent.y = bottom * TILE - ent.h - 0.001;
+          ent.vy = 0;
+          break;
+        }
+      } else if (ent.vy < 0) {
+        if (isSolidAt(tx, top)) {
+          ent.y = (top + 1) * TILE + 0.001;
+          ent.vy = 0;
+          break;
+        }
+      }
+    }
+  }
+
+  function updateHUD() {
+    hudLeft.textContent =
+      `SUPER EMILI • Monete: ${coinsGot}/${coinsTotal} • Vite: ${lives}` + (won ? " • ✅" : "");
+  }
+
+  function render() {
+    drawBackground();
+
+    ctx.save();
+    ctx.translate(0,0);
+
+    drawTiles();
+    drawEnemies();
+    drawPlayer();
+
+    ctx.restore();
+
+    drawOverlay();
+  }
+
+  // Start loop
+  requestAnimationFrame(step);
+
+  // expose reset
+  window.resetGame = resetGame;
+})();
+</script>
+</body>
+</html>
